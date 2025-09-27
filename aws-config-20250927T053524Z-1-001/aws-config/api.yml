@@ -1,0 +1,840 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS CloudFormation Template for Lambda Functions and API Gateway for Expense Tracker'
+
+Resources:
+  # API Gateway REST API
+  ExpenseTrackerAPI:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: ExpenseTrackerAPI
+      Description: API for Expense Tracker application
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # API Gateway Resource for /expenses
+  ExpensesResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      ParentId: !GetAtt ExpenseTrackerAPI.RootResourceId
+      PathPart: expenses
+
+  # API Gateway Resource for /budgets
+  BudgetsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      ParentId: !GetAtt ExpenseTrackerAPI.RootResourceId
+      PathPart: budgets
+
+  # API Gateway Resource for /categories
+  CategoriesResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      ParentId: !GetAtt ExpenseTrackerAPI.RootResourceId
+      PathPart: categories
+
+  # API Gateway Resource for /receipts
+  ReceiptsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      ParentId: !GetAtt ExpenseTrackerAPI.RootResourceId
+      PathPart: receipts
+
+  # API Gateway Method for GET /expenses
+  GetExpensesMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      ResourceId: !Ref ExpensesResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetExpensesFunction.Arn}/invocations
+
+  # API Gateway Method for POST /expenses
+  CreateExpenseMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      ResourceId: !Ref ExpensesResource
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${CreateExpenseFunction.Arn}/invocations
+
+  # API Gateway Method for GET /budgets
+  GetBudgetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      ResourceId: !Ref BudgetsResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetBudgetFunction.Arn}/invocations
+
+  # API Gateway Method for POST /budgets
+  UpdateBudgetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      ResourceId: !Ref BudgetsResource
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UpdateBudgetFunction.Arn}/invocations
+
+  # API Gateway Method for GET /categories
+  GetCategoriesMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      ResourceId: !Ref CategoriesResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetCategoriesFunction.Arn}/invocations
+
+  # API Gateway Method for POST /receipts
+  UploadReceiptMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      ResourceId: !Ref ReceiptsResource
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UploadReceiptFunction.Arn}/invocations
+
+  # Cognito User Pool Authorizer
+  CognitoAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: CognitoUserPoolAuthorizer
+      RestApiId: !Ref ExpenseTrackerAPI
+      Type: COGNITO_USER_POOLS
+      IdentitySource: method.request.header.Authorization
+      ProviderARNs:
+        - !ImportValue ExpenseTracker-UserPoolArn
+
+  # API Gateway Deployment
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - GetExpensesMethod
+      - CreateExpenseMethod
+      - GetBudgetMethod
+      - UpdateBudgetMethod
+      - GetCategoriesMethod
+      - UploadReceiptMethod
+    Properties:
+      RestApiId: !Ref ExpenseTrackerAPI
+      StageName: prod
+
+  # Lambda Function for GET /expenses
+  GetExpensesFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ExpenseTracker-GetExpenses
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const dynamodb = new AWS.DynamoDB.DocumentClient();
+          
+          exports.handler = async (event) => {
+            try {
+              console.log('Event:', JSON.stringify(event));
+              
+              // Get the user ID from the Cognito authorizer context
+              const userId = event.requestContext.authorizer.claims.sub;
+              
+              // Get query parameters
+              const queryParams = event.queryStringParameters || {};
+              const startDate = queryParams.startDate;
+              const endDate = queryParams.endDate;
+              const category = queryParams.category;
+              const limit = queryParams.limit ? parseInt(queryParams.limit) : 50;
+              
+              let params = {
+                TableName: 'ExpenseTracker-Expenses',
+                KeyConditionExpression: 'userId = :userId',
+                ExpressionAttributeValues: {
+                  ':userId': userId
+                },
+                Limit: limit
+              };
+              
+              // If date range is provided, use the UserDateIndex
+              if (startDate && endDate) {
+                params.IndexName = 'UserDateIndex';
+                params.KeyConditionExpression = 'userId = :userId AND createdAt BETWEEN :startDate AND :endDate';
+                params.ExpressionAttributeValues[':startDate'] = startDate;
+                params.ExpressionAttributeValues[':endDate'] = endDate;
+              }
+              
+              // If category is provided, use the UserCategoryIndex
+              if (category && !startDate && !endDate) {
+                params.IndexName = 'UserCategoryIndex';
+                params.KeyConditionExpression = 'userId = :userId AND category = :category';
+                params.ExpressionAttributeValues[':category'] = category;
+              } else if (category) {
+                // If both date range and category are provided, we need to filter after query
+                params.FilterExpression = 'category = :category';
+                params.ExpressionAttributeValues[':category'] = category;
+              }
+              
+              const result = await dynamodb.query(params).promise();
+              
+              return {
+                statusCode: 200,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({
+                  expenses: result.Items,
+                  count: result.Count,
+                  scannedCount: result.ScannedCount
+                })
+              };
+            } catch (error) {
+              console.error('Error getting expenses:', error);
+              return {
+                statusCode: 500,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({ error: error.message })
+              };
+            }
+          };
+      Runtime: nodejs14.x
+      Timeout: 10
+      MemorySize: 128
+
+  # Lambda Function for POST /expenses
+  CreateExpenseFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ExpenseTracker-CreateExpense
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const dynamodb = new AWS.DynamoDB.DocumentClient();
+          const { v4: uuidv4 } = require('uuid');
+          
+          exports.handler = async (event) => {
+            try {
+              console.log('Event:', JSON.stringify(event));
+              
+              // Get the user ID from the Cognito authorizer context
+              const userId = event.requestContext.authorizer.claims.sub;
+              
+              // Parse the request body
+              const requestBody = JSON.parse(event.body);
+              
+              // Validate required fields
+              if (!requestBody.amount || !requestBody.category || !requestBody.date) {
+                return {
+                  statusCode: 400,
+                  headers: {
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Credentials': true
+                  },
+                  body: JSON.stringify({ error: 'Missing required fields: amount, category, date' })
+                };
+              }
+              
+              // Create a new expense item
+              const expenseId = uuidv4();
+              const timestamp = new Date().toISOString();
+              
+              const expenseItem = {
+                userId: userId,
+                expenseId: expenseId,
+                amount: requestBody.amount,
+                category: requestBody.category,
+                description: requestBody.description || '',
+                date: requestBody.date,
+                createdAt: timestamp,
+                updatedAt: timestamp,
+                receiptUrl: requestBody.receiptUrl || null
+              };
+              
+              // Save the expense to DynamoDB
+              await dynamodb.put({
+                TableName: 'ExpenseTracker-Expenses',
+                Item: expenseItem
+              }).promise();
+              
+              return {
+                statusCode: 201,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({
+                  message: 'Expense created successfully',
+                  expense: expenseItem
+                })
+              };
+            } catch (error) {
+              console.error('Error creating expense:', error);
+              return {
+                statusCode: 500,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({ error: error.message })
+              };
+            }
+          };
+      Runtime: nodejs14.x
+      Timeout: 10
+      MemorySize: 128
+
+  # Lambda Function for GET /budgets
+  GetBudgetFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ExpenseTracker-GetBudget
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const dynamodb = new AWS.DynamoDB.DocumentClient();
+          const cognito = new AWS.CognitoIdentityServiceProvider();
+          
+          exports.handler = async (event) => {
+            try {
+              console.log('Event:', JSON.stringify(event));
+              
+              // Get the user ID from the Cognito authorizer context
+              const userId = event.requestContext.authorizer.claims.sub;
+              const userPoolId = event.requestContext.authorizer.claims.iss.split('/').pop();
+              
+              // Try to get the budget from Cognito user attributes first
+              try {
+                const userResponse = await cognito.adminGetUser({
+                  UserPoolId: userPoolId,
+                  Username: userId
+                }).promise();
+                
+                const monthlyBudgetAttribute = userResponse.UserAttributes.find(
+                  attr => attr.Name === 'custom:monthlyBudget'
+                );
+                
+                if (monthlyBudgetAttribute && monthlyBudgetAttribute.Value) {
+                  return {
+                    statusCode: 200,
+                    headers: {
+                      'Access-Control-Allow-Origin': '*',
+                      'Access-Control-Allow-Credentials': true
+                    },
+                    body: JSON.stringify({
+                      budget: {
+                        amount: monthlyBudgetAttribute.Value,
+                        userId: userId,
+                        source: 'cognito'
+                      }
+                    })
+                  };
+                }
+              } catch (cognitoError) {
+                console.warn('Error getting user from Cognito:', cognitoError);
+                // Continue to check DynamoDB
+              }
+              
+              // If not found in Cognito, check DynamoDB
+              const params = {
+                TableName: 'ExpenseTracker-Budgets',
+                KeyConditionExpression: 'userId = :userId',
+                ExpressionAttributeValues: {
+                  ':userId': userId
+                },
+                Limit: 1
+              };
+              
+              const result = await dynamodb.query(params).promise();
+              
+              if (result.Items && result.Items.length > 0) {
+                return {
+                  statusCode: 200,
+                  headers: {
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Credentials': true
+                  },
+                  body: JSON.stringify({
+                    budget: {
+                      ...result.Items[0],
+                      source: 'dynamodb'
+                    }
+                  })
+                };
+              }
+              
+              // No budget found
+              return {
+                statusCode: 404,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({ message: 'No budget found for user' })
+              };
+            } catch (error) {
+              console.error('Error getting budget:', error);
+              return {
+                statusCode: 500,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({ error: error.message })
+              };
+            }
+          };
+      Runtime: nodejs14.x
+      Timeout: 10
+      MemorySize: 128
+
+  # Lambda Function for POST /budgets
+  UpdateBudgetFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ExpenseTracker-UpdateBudget
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const dynamodb = new AWS.DynamoDB.DocumentClient();
+          const cognito = new AWS.CognitoIdentityServiceProvider();
+          const { v4: uuidv4 } = require('uuid');
+          
+          exports.handler = async (event) => {
+            try {
+              console.log('Event:', JSON.stringify(event));
+              
+              // Get the user ID from the Cognito authorizer context
+              const userId = event.requestContext.authorizer.claims.sub;
+              const userPoolId = event.requestContext.authorizer.claims.iss.split('/').pop();
+              
+              // Parse the request body
+              const requestBody = JSON.parse(event.body);
+              
+              // Validate required fields
+              if (!requestBody.amount) {
+                return {
+                  statusCode: 400,
+                  headers: {
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Credentials': true
+                  },
+                  body: JSON.stringify({ error: 'Missing required field: amount' })
+                };
+              }
+              
+              // Update the budget in Cognito user attributes
+              try {
+                await cognito.adminUpdateUserAttributes({
+                  UserPoolId: userPoolId,
+                  Username: userId,
+                  UserAttributes: [
+                    {
+                      Name: 'custom:monthlyBudget',
+                      Value: requestBody.amount.toString()
+                    }
+                  ]
+                }).promise();
+                
+                return {
+                  statusCode: 200,
+                  headers: {
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Credentials': true
+                  },
+                  body: JSON.stringify({
+                    message: 'Budget updated successfully',
+                    budget: {
+                      amount: requestBody.amount,
+                      userId: userId,
+                      source: 'cognito'
+                    }
+                  })
+                };
+              } catch (cognitoError) {
+                console.warn('Error updating user in Cognito:', cognitoError);
+                // Fall back to DynamoDB
+              }
+              
+              // If Cognito update fails, update in DynamoDB
+              const timestamp = new Date().toISOString();
+              
+              // Check if a budget already exists
+              const queryParams = {
+                TableName: 'ExpenseTracker-Budgets',
+                KeyConditionExpression: 'userId = :userId',
+                ExpressionAttributeValues: {
+                  ':userId': userId
+                },
+                Limit: 1
+              };
+              
+              const existingBudget = await dynamodb.query(queryParams).promise();
+              
+              let budgetItem;
+              
+              if (existingBudget.Items && existingBudget.Items.length > 0) {
+                // Update existing budget
+                budgetItem = {
+                  ...existingBudget.Items[0],
+                  amount: requestBody.amount,
+                  updatedAt: timestamp
+                };
+              } else {
+                // Create new budget
+                budgetItem = {
+                  userId: userId,
+                  budgetId: uuidv4(),
+                  amount: requestBody.amount,
+                  createdAt: timestamp,
+                  updatedAt: timestamp
+                };
+              }
+              
+              // Save the budget to DynamoDB
+              await dynamodb.put({
+                TableName: 'ExpenseTracker-Budgets',
+                Item: budgetItem
+              }).promise();
+              
+              return {
+                statusCode: 200,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({
+                  message: 'Budget updated successfully',
+                  budget: {
+                    ...budgetItem,
+                    source: 'dynamodb'
+                  }
+                })
+              };
+            } catch (error) {
+              console.error('Error updating budget:', error);
+              return {
+                statusCode: 500,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({ error: error.message })
+              };
+            }
+          };
+      Runtime: nodejs14.x
+      Timeout: 10
+      MemorySize: 128
+
+  # Lambda Function for GET /categories
+  GetCategoriesFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ExpenseTracker-GetCategories
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const dynamodb = new AWS.DynamoDB.DocumentClient();
+          
+          // Default categories if none are found
+          const DEFAULT_CATEGORIES = [
+            { id: 'food-drink', name: 'Food & Drink', color: '#4285F4' },
+            { id: 'shopping', name: 'Shopping', color: '#EA4335' },
+            { id: 'housing', name: 'Housing', color: '#FBBC05' },
+            { id: 'transportation', name: 'Transportation', color: '#34A853' },
+            { id: 'entertainment', name: 'Entertainment', color: '#FF6D01' },
+            { id: 'health', name: 'Health', color: '#46BDC6' },
+            { id: 'travel', name: 'Travel', color: '#7C4DFF' },
+            { id: 'education', name: 'Education', color: '#795548' },
+            { id: 'office-supplies', name: 'Office Supplies', color: '#9E9E9E' },
+            { id: 'other', name: 'Other', color: '#607D8B' }
+          ];
+          
+          exports.handler = async (event) => {
+            try {
+              console.log('Event:', JSON.stringify(event));
+              
+              // Get the user ID from the Cognito authorizer context
+              const userId = event.requestContext.authorizer.claims.sub;
+              
+              // Query for user-defined categories
+              const params = {
+                TableName: 'ExpenseTracker-Categories',
+                KeyConditionExpression: 'userId = :userId',
+                ExpressionAttributeValues: {
+                  ':userId': userId
+                }
+              };
+              
+              const result = await dynamodb.query(params).promise();
+              
+              // If user has custom categories, return those
+              if (result.Items && result.Items.length > 0) {
+                return {
+                  statusCode: 200,
+                  headers: {
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Credentials': true
+                  },
+                  body: JSON.stringify({
+                    categories: result.Items.map(item => ({
+                      id: item.categoryId,
+                      name: item.name,
+                      color: item.color
+                    }))
+                  })
+                };
+              }
+              
+              // Otherwise, return default categories
+              return {
+                statusCode: 200,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({
+                  categories: DEFAULT_CATEGORIES,
+                  isDefault: true
+                })
+              };
+            } catch (error) {
+              console.error('Error getting categories:', error);
+              return {
+                statusCode: 500,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({ error: error.message })
+              };
+            }
+          };
+      Runtime: nodejs14.x
+      Timeout: 10
+      MemorySize: 128
+
+  # Lambda Function for POST /receipts
+  UploadReceiptFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ExpenseTracker-UploadReceipt
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const s3 = new AWS.S3();
+          
+          exports.handler = async (event) => {
+            try {
+              console.log('Event:', JSON.stringify(event));
+              
+              // Get the user ID from the Cognito authorizer context
+              const userId = event.requestContext.authorizer.claims.sub;
+              
+              // Parse the request body
+              const requestBody = JSON.parse(event.body);
+              
+              // Validate required fields
+              if (!requestBody.fileName || !requestBody.contentType) {
+                return {
+                  statusCode: 400,
+                  headers: {
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Credentials': true
+                  },
+                  body: JSON.stringify({ error: 'Missing required fields: fileName, contentType' })
+                };
+              }
+              
+              // Generate a unique file name
+              const timestamp = Date.now();
+              const key = `receipts/${userId}/${timestamp}-${requestBody.fileName}`;
+              
+              // Generate a pre-signed URL for uploading the file
+              const presignedUrl = s3.getSignedUrl('putObject', {
+                Bucket: 'expense-tracker-receipts',
+                Key: key,
+                ContentType: requestBody.contentType,
+                Expires: 300 // URL expires in 5 minutes
+              });
+              
+              return {
+                statusCode: 200,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({
+                  uploadUrl: presignedUrl,
+                  key: key,
+                  url: `https://expense-tracker-receipts.s3.amazonaws.com/${key}`
+                })
+              };
+            } catch (error) {
+              console.error('Error generating upload URL:', error);
+              return {
+                statusCode: 500,
+                headers: {
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Credentials': true
+                },
+                body: JSON.stringify({ error: error.message })
+              };
+            }
+          };
+      Runtime: nodejs14.x
+      Timeout: 10
+      MemorySize: 128
+
+  # IAM Role for Lambda Functions
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !ImportValue ExpenseTracker-ExpensesTableArn
+                  - !ImportValue ExpenseTracker-BudgetsTableArn
+                  - !ImportValue ExpenseTracker-CategoriesTableArn
+                  - !ImportValue ExpenseTracker-ReceiptsTableArn
+                  - !Sub ${!ImportValue ExpenseTracker-ExpensesTableArn}/index/*
+        - PolicyName: CognitoAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:AdminUpdateUserAttributes
+                Resource: !ImportValue ExpenseTracker-UserPoolArn
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub arn:aws:s3:::expense-tracker-receipts/*
+
+  # Lambda Permissions for API Gateway
+  GetExpensesFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref GetExpensesFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ExpenseTrackerAPI}/*/GET/expenses
+
+  CreateExpenseFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref CreateExpenseFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ExpenseTrackerAPI}/*/POST/expenses
+
+  GetBudgetFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref GetBudgetFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ExpenseTrackerAPI}/*/GET/budgets
+
+  UpdateBudgetFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref UpdateBudgetFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ExpenseTrackerAPI}/*/POST/budgets
+
+  GetCategoriesFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref GetCategoriesFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ExpenseTrackerAPI}/*/GET/categories
+
+  UploadReceiptFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref UploadReceiptFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ExpenseTrackerAPI}/*/POST/receipts
+
+Outputs:
+  ApiEndpoint:
+    Description: URL of the API Gateway endpoint
+    Value: !Sub https://${ExpenseTrackerAPI}.execute-api.${AWS::Region}.amazonaws.com/prod
+    Export:
+      Name: ExpenseTracker-ApiEndpoint

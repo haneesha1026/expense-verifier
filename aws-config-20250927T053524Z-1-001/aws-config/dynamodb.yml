@@ -1,0 +1,293 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS CloudFormation Template for DynamoDB Tables for Expense Tracker'
+
+Resources:
+  # DynamoDB Table for storing user expenses
+  ExpensesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ExpenseTracker-Expenses
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: expenseId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+        - AttributeName: category
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: expenseId
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: UserDateIndex
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: UserCategoryIndex
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: category
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # DynamoDB Table for storing user budgets
+  BudgetsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ExpenseTracker-Budgets
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: budgetId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: budgetId
+          KeyType: RANGE
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+
+  # DynamoDB Table for storing user categories
+  CategoriesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ExpenseTracker-Categories
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: categoryId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: categoryId
+          KeyType: RANGE
+
+  # Lambda function for DynamoDB Stream processing (for notifications)
+  ExpenseNotificationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ExpenseTracker-NotificationProcessor
+      Handler: index.handler
+      Role: !GetAtt ExpenseNotificationRole.Arn
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const sns = new AWS.SNS();
+          const dynamodb = new AWS.DynamoDB.DocumentClient();
+
+          exports.handler = async (event) => {
+            try {
+              console.log('Processing DynamoDB Stream event:', JSON.stringify(event));
+              
+              // Process each record in the stream
+              for (const record of event.Records) {
+                // Only process new expense insertions
+                if (record.eventName === 'INSERT' && record.eventSourceARN.includes('ExpenseTracker-Expenses')) {
+                  const newExpense = AWS.DynamoDB.Converter.unmarshall(record.dynamodb.NewImage);
+                  
+                  // Get user's budget from DynamoDB
+                  const budgetParams = {
+                    TableName: 'ExpenseTracker-Budgets',
+                    KeyConditionExpression: 'userId = :userId',
+                    ExpressionAttributeValues: {
+                      ':userId': newExpense.userId
+                    },
+                    Limit: 1
+                  };
+                  
+                  const budgetResult = await dynamodb.query(budgetParams).promise();
+                  const userBudget = budgetResult.Items && budgetResult.Items.length > 0 ? 
+                                    budgetResult.Items[0] : null;
+                  
+                  if (!userBudget) {
+                    console.log('No budget found for user:', newExpense.userId);
+                    continue;
+                  }
+                  
+                  // Get user's total expenses for the current month
+                  const currentDate = new Date();
+                  const firstDayOfMonth = new Date(currentDate.getFullYear(), currentDate.getMonth(), 1).toISOString();
+                  const lastDayOfMonth = new Date(currentDate.getFullYear(), currentDate.getMonth() + 1, 0).toISOString();
+                  
+                  const expenseParams = {
+                    TableName: 'ExpenseTracker-Expenses',
+                    IndexName: 'UserDateIndex',
+                    KeyConditionExpression: 'userId = :userId AND createdAt BETWEEN :startDate AND :endDate',
+                    ExpressionAttributeValues: {
+                      ':userId': newExpense.userId,
+                      ':startDate': firstDayOfMonth,
+                      ':endDate': lastDayOfMonth
+                    }
+                  };
+                  
+                  const expenseResult = await dynamodb.query(expenseParams).promise();
+                  const totalExpenses = expenseResult.Items.reduce((sum, expense) => sum + parseFloat(expense.amount), 0);
+                  
+                  // Check if user is approaching or has exceeded their budget
+                  const budgetAmount = parseFloat(userBudget.amount);
+                  const budgetPercentage = (totalExpenses / budgetAmount) * 100;
+                  
+                  // Get user's notification preferences (email, phone, etc.)
+                  // This would typically be stored in a user preferences table or in Cognito user attributes
+                  // For this example, we'll assume the user has an email attribute in their budget record
+                  const userEmail = userBudget.email || 'user@example.com';
+                  
+                  // Send notifications based on budget thresholds
+                  if (budgetPercentage >= 90) {
+                    // User has exceeded 90% of their budget
+                    await sendNotification({
+                      userId: newExpense.userId,
+                      email: userEmail,
+                      subject: 'Budget Alert: You have exceeded 90% of your monthly budget',
+                      message: `You have spent $${totalExpenses.toFixed(2)} of your $${budgetAmount.toFixed(2)} monthly budget (${budgetPercentage.toFixed(0)}%).`
+                    });
+                  } else if (budgetPercentage >= 75 && budgetPercentage < 90) {
+                    // User has exceeded 75% of their budget
+                    await sendNotification({
+                      userId: newExpense.userId,
+                      email: userEmail,
+                      subject: 'Budget Alert: You have exceeded 75% of your monthly budget',
+                      message: `You have spent $${totalExpenses.toFixed(2)} of your $${budgetAmount.toFixed(2)} monthly budget (${budgetPercentage.toFixed(0)}%).`
+                    });
+                  }
+                }
+              }
+              
+              return { statusCode: 200, body: 'Processed successfully' };
+            } catch (error) {
+              console.error('Error processing DynamoDB Stream:', error);
+              return { statusCode: 500, body: JSON.stringify({ error: error.message }) };
+            }
+          };
+          
+          // Helper function to send notifications via SNS
+          async function sendNotification({ userId, email, subject, message }) {
+            try {
+              // Create an SNS topic for the user if it doesn't exist
+              const topicName = `ExpenseTracker-Notifications-${userId}`;
+              let topicArn;
+              
+              try {
+                // Check if the topic already exists
+                const topics = await sns.listTopics().promise();
+                const existingTopic = topics.Topics.find(topic => topic.TopicArn.includes(topicName));
+                
+                if (existingTopic) {
+                  topicArn = existingTopic.TopicArn;
+                } else {
+                  // Create a new topic
+                  const createTopicResult = await sns.createTopic({ Name: topicName }).promise();
+                  topicArn = createTopicResult.TopicArn;
+                  
+                  // Subscribe the user's email to the topic
+                  await sns.subscribe({
+                    Protocol: 'email',
+                    TopicArn: topicArn,
+                    Endpoint: email
+                  }).promise();
+                }
+              } catch (error) {
+                console.error('Error managing SNS topic:', error);
+                throw error;
+              }
+              
+              // Send the notification
+              await sns.publish({
+                TopicArn: topicArn,
+                Subject: subject,
+                Message: message
+              }).promise();
+              
+              console.log(`Notification sent to ${email} via SNS topic ${topicArn}`);
+              return true;
+            } catch (error) {
+              console.error('Error sending notification:', error);
+              return false;
+            }
+          }
+      Runtime: nodejs14.x
+      Timeout: 60
+      MemorySize: 256
+
+  # IAM Role for the Lambda function
+  ExpenseNotificationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAndSNSAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !GetAtt ExpensesTable.Arn
+                  - !GetAtt ExpensesTable.Arn/index/*
+                  - !GetAtt BudgetsTable.Arn
+              - Effect: Allow
+                Action:
+                  - sns:CreateTopic
+                  - sns:Subscribe
+                  - sns:Publish
+                  - sns:ListTopics
+                Resource: '*'
+
+  # Event Source Mapping for DynamoDB Stream to Lambda
+  ExpenseStreamMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      BatchSize: 10
+      Enabled: true
+      EventSourceArn: !GetAtt ExpensesTable.StreamArn
+      FunctionName: !GetAtt ExpenseNotificationFunction.Arn
+      StartingPosition: LATEST
+
+Outputs:
+  ExpensesTableName:
+    Description: Name of the DynamoDB table for storing expenses
+    Value: !Ref ExpensesTable
+    Export:
+      Name: ExpenseTracker-ExpensesTableName
+
+  BudgetsTableName:
+    Description: Name of the DynamoDB table for storing budgets
+    Value: !Ref BudgetsTable
+    Export:
+      Name: ExpenseTracker-BudgetsTableName
+
+  CategoriesTableName:
+    Description: Name of the DynamoDB table for storing categories
+    Value: !Ref CategoriesTable
+    Export:
+      Name: ExpenseTracker-CategoriesTableName

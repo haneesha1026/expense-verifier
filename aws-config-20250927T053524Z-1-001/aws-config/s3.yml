@@ -1,0 +1,300 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS CloudFormation Template for S3 Bucket for Expense Tracker Receipts'
+
+Resources:
+  # S3 Bucket for storing receipts
+  ReceiptsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: expense-tracker-receipts
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - '*'
+            AllowedMethods:
+              - GET
+              - PUT
+              - POST
+              - DELETE
+              - HEAD
+            AllowedOrigins:
+              - '*'  # In production, restrict to your domain
+            ExposedHeaders:
+              - ETag
+              - x-amz-server-side-encryption
+              - x-amz-request-id
+              - x-amz-id-2
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToGlacierAfterOneYear
+            Status: Enabled
+            Transitions:
+              - StorageClass: GLACIER
+                TransitionInDays: 365
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: receipts/
+                  - Name: suffix
+                    Value: .jpg
+            Function: !GetAtt ReceiptProcessingFunction.Arn
+          - Event: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: receipts/
+                  - Name: suffix
+                    Value: .png
+            Function: !GetAtt ReceiptProcessingFunction.Arn
+          - Event: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: receipts/
+                  - Name: suffix
+                    Value: .pdf
+            Function: !GetAtt ReceiptProcessingFunction.Arn
+
+  # Lambda function for processing receipts with Textract
+  ReceiptProcessingFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ExpenseTracker-ReceiptProcessing
+      Handler: index.handler
+      Role: !GetAtt ReceiptProcessingRole.Arn
+      Code:
+        ZipFile: |
+          const AWS = require('aws-sdk');
+          const textract = new AWS.Textract();
+          const dynamodb = new AWS.DynamoDB.DocumentClient();
+          const s3 = new AWS.S3();
+
+          exports.handler = async (event) => {
+            try {
+              // Get the S3 bucket and key from the event
+              const bucket = event.Records[0].s3.bucket.name;
+              const key = decodeURIComponent(event.Records[0].s3.object.key.replace(/\+/g, ' '));
+              
+              console.log(`Processing receipt from ${bucket}/${key}`);
+              
+              // Extract user ID from the key (assuming format: receipts/USER_ID/filename)
+              const keyParts = key.split('/');
+              const userId = keyParts[1]; // This would be the Cognito user ID
+              
+              // Use Textract to analyze the receipt
+              const params = {
+                Document: {
+                  S3Object: {
+                    Bucket: bucket,
+                    Name: key
+                  }
+                },
+                FeatureTypes: ['TABLES', 'FORMS']
+              };
+              
+              const textractResponse = await textract.analyzeDocument(params).promise();
+              
+              // Process the Textract response to extract relevant information
+              // This is a simplified example - in a real app, you would implement more sophisticated parsing
+              let totalAmount = null;
+              let date = null;
+              let merchantName = null;
+              
+              // Extract key-value pairs from the Textract response
+              const keyValuePairs = {};
+              textractResponse.Blocks.forEach(block => {
+                if (block.BlockType === 'KEY_VALUE_SET' && block.EntityTypes && block.EntityTypes.includes('KEY')) {
+                  const key = getTextFromBlock(block, textractResponse.Blocks);
+                  const valueBlock = getValueBlock(block, textractResponse.Blocks);
+                  if (valueBlock) {
+                    const value = getTextFromBlock(valueBlock, textractResponse.Blocks);
+                    keyValuePairs[key.toLowerCase()] = value;
+                  }
+                }
+              });
+              
+              // Look for total amount
+              if (keyValuePairs['total'] || keyValuePairs['amount'] || keyValuePairs['total amount']) {
+                totalAmount = keyValuePairs['total'] || keyValuePairs['amount'] || keyValuePairs['total amount'];
+                // Clean up the amount (remove currency symbols, etc.)
+                totalAmount = totalAmount.replace(/[^0-9.]/g, '');
+              }
+              
+              // Look for date
+              if (keyValuePairs['date']) {
+                date = keyValuePairs['date'];
+              }
+              
+              // Look for merchant name
+              if (keyValuePairs['merchant'] || keyValuePairs['vendor'] || keyValuePairs['business']) {
+                merchantName = keyValuePairs['merchant'] || keyValuePairs['vendor'] || keyValuePairs['business'];
+              }
+              
+              // Store the extracted information in DynamoDB
+              if (totalAmount || date || merchantName) {
+                const receiptData = {
+                  userId: userId,
+                  receiptId: `receipt-${Date.now()}`,
+                  s3Key: key,
+                  extractedAmount: totalAmount,
+                  extractedDate: date,
+                  extractedMerchant: merchantName,
+                  rawTextractResponse: JSON.stringify(textractResponse),
+                  createdAt: new Date().toISOString(),
+                  status: 'PROCESSED'
+                };
+                
+                await dynamodb.put({
+                  TableName: 'ExpenseTracker-Receipts',
+                  Item: receiptData
+                }).promise();
+                
+                console.log('Receipt data saved to DynamoDB:', receiptData);
+                return {
+                  statusCode: 200,
+                  body: JSON.stringify({
+                    message: 'Receipt processed successfully',
+                    data: {
+                      amount: totalAmount,
+                      date: date,
+                      merchant: merchantName
+                    }
+                  })
+                };
+              } else {
+                console.log('No relevant information extracted from receipt');
+                return {
+                  statusCode: 200,
+                  body: JSON.stringify({
+                    message: 'No relevant information extracted from receipt'
+                  })
+                };
+              }
+            } catch (error) {
+              console.error('Error processing receipt:', error);
+              return {
+                statusCode: 500,
+                body: JSON.stringify({
+                  message: 'Error processing receipt',
+                  error: error.message
+                })
+              };
+            }
+          };
+          
+          // Helper function to get text from a block
+          function getTextFromBlock(block, blocks) {
+            if (block.Text) {
+              return block.Text;
+            }
+            
+            let text = '';
+            if (block.Relationships) {
+              block.Relationships.forEach(relationship => {
+                if (relationship.Type === 'CHILD') {
+                  relationship.Ids.forEach(id => {
+                    const childBlock = blocks.find(b => b.Id === id);
+                    if (childBlock && childBlock.Text) {
+                      text += childBlock.Text + ' ';
+                    }
+                  });
+                }
+              });
+            }
+            return text.trim();
+          }
+          
+          // Helper function to get the value block for a key block
+          function getValueBlock(keyBlock, blocks) {
+            if (keyBlock.Relationships) {
+              const valueRelationship = keyBlock.Relationships.find(rel => rel.Type === 'VALUE');
+              if (valueRelationship && valueRelationship.Ids && valueRelationship.Ids.length > 0) {
+                return blocks.find(b => b.Id === valueRelationship.Ids[0]);
+              }
+            }
+            return null;
+          }
+      Runtime: nodejs14.x
+      Timeout: 30
+      MemorySize: 256
+
+  # IAM Role for the Lambda function
+  ReceiptProcessingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: TextractAndDynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - textract:AnalyzeDocument
+                  - textract:DetectDocumentText
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt ReceiptsTable.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub '${ReceiptsBucket.Arn}/*'
+
+  # DynamoDB Table for storing receipt data
+  ReceiptsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ExpenseTracker-Receipts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: receiptId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: receiptId
+          KeyType: RANGE
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+
+  # Permission for S3 to invoke Lambda
+  LambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ReceiptProcessingFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt ReceiptsBucket.Arn
+
+Outputs:
+  ReceiptsBucketName:
+    Description: Name of the S3 bucket for storing receipts
+    Value: !Ref ReceiptsBucket
+    Export:
+      Name: ExpenseTracker-ReceiptsBucketName
+
+  ReceiptsTableName:
+    Description: Name of the DynamoDB table for storing receipt data
+    Value: !Ref ReceiptsTable
+    Export:
+      Name: ExpenseTracker-ReceiptsTableName

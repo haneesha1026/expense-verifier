@@ -1,0 +1,291 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CloudFormation template for Receipt Processing with S3, Lambda, Textract, and API Gateway'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - test
+      - prod
+    Description: Environment name
+
+  S3BucketName:
+    Type: String
+    Default: cloudverse123456
+    Description: Name of the S3 bucket for storing receipts
+
+Resources:
+  # S3 Bucket for storing receipts
+  ReceiptsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref S3BucketName
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - '*'
+            AllowedMethods:
+              - GET
+              - PUT
+              - POST
+              - DELETE
+              - HEAD
+            AllowedOrigins:
+              - '*'
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldObjects
+            Status: Enabled
+            ExpirationInDays: 365
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # DynamoDB Table for storing receipt data
+  ReceiptsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ExpenseTracker-Receipts-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: receiptId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: receiptId
+          KeyType: RANGE
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # IAM Role for Lambda functions
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: ReceiptProcessingPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 's3:GetObject'
+                  - 's3:PutObject'
+                  - 's3:DeleteObject'
+                Resource: !Sub 'arn:aws:s3:::${S3BucketName}/*'
+              - Effect: Allow
+                Action:
+                  - 'textract:AnalyzeDocument'
+                  - 'textract:DetectDocumentText'
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - 'dynamodb:PutItem'
+                  - 'dynamodb:GetItem'
+                  - 'dynamodb:UpdateItem'
+                  - 'dynamodb:DeleteItem'
+                  - 'dynamodb:Query'
+                  - 'dynamodb:Scan'
+                Resource: !GetAtt ReceiptsTable.Arn
+
+  # Lambda function for processing receipts
+  ReceiptProcessingFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub receipt-processing-${Environment}
+      Handler: receiptProcessingFunction.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref S3BucketName
+        S3Key: lambda/receiptProcessingFunction.zip
+      Runtime: nodejs14.x
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ReceiptsTable
+          BUCKET_NAME: !Ref S3BucketName
+          ENVIRONMENT: !Ref Environment
+
+  # Lambda permission for S3 to invoke the function
+  ReceiptProcessingPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: 'lambda:InvokeFunction'
+      FunctionName: !Ref ReceiptProcessingFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub 'arn:aws:s3:::${S3BucketName}'
+      SourceAccount: !Ref 'AWS::AccountId'
+
+  # S3 bucket notification configuration
+  BucketNotification:
+    Type: AWS::S3::BucketNotification
+    Properties:
+      Bucket: !Ref ReceiptsBucket
+      LambdaConfigurations:
+        - Event: 's3:ObjectCreated:*'
+          Filter:
+            S3Key:
+              Rules:
+                - Name: suffix
+                  Value: .jpg
+                - Name: suffix
+                  Value: .jpeg
+                - Name: suffix
+                  Value: .png
+                - Name: suffix
+                  Value: .pdf
+          Function: !GetAtt ReceiptProcessingFunction.Arn
+
+  # Lambda function for getting receipt data
+  GetReceiptDataFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub get-receipt-data-${Environment}
+      Handler: getReceiptDataFunction.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref S3BucketName
+        S3Key: lambda/getReceiptDataFunction.zip
+      Runtime: nodejs14.x
+      Timeout: 10
+      MemorySize: 128
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ReceiptsTable
+          ENVIRONMENT: !Ref Environment
+
+  # API Gateway REST API
+  ReceiptAPI:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub receipt-api-${Environment}
+      Description: API for receipt processing
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # API Gateway Resource for receipts
+  ReceiptsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ReceiptAPI
+      ParentId: !GetAtt ReceiptAPI.RootResourceId
+      PathPart: receipts
+
+  # API Gateway Resource for specific receipt
+  ReceiptResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ReceiptAPI
+      ParentId: !Ref ReceiptsResource
+      PathPart: '{receiptId}'
+
+  # API Gateway Method for getting all receipts
+  GetReceiptsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ReceiptAPI
+      ResourceId: !Ref ReceiptsResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetReceiptDataFunction.Arn}/invocations
+
+  # API Gateway Method for getting a specific receipt
+  GetReceiptMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ReceiptAPI
+      ResourceId: !Ref ReceiptResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetReceiptDataFunction.Arn}/invocations
+
+  # API Gateway Authorizer using Cognito User Pool
+  ApiAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: CognitoAuthorizer
+      RestApiId: !Ref ReceiptAPI
+      Type: COGNITO_USER_POOLS
+      IdentitySource: method.request.header.Authorization
+      ProviderARNs:
+        - !ImportValue ExpenseTrackerCognitoUserPoolArn
+
+  # API Gateway Deployment
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - GetReceiptsMethod
+      - GetReceiptMethod
+    Properties:
+      RestApiId: !Ref ReceiptAPI
+      StageName: !Ref Environment
+
+  # Lambda permission for API Gateway to invoke the function
+  GetReceiptDataPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: 'lambda:InvokeFunction'
+      FunctionName: !Ref GetReceiptDataFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ReceiptAPI}/*'
+
+Outputs:
+  ReceiptsBucketName:
+    Description: Name of the S3 bucket for storing receipts
+    Value: !Ref ReceiptsBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ReceiptsBucketName'
+
+  ReceiptsTableName:
+    Description: Name of the DynamoDB table for storing receipt data
+    Value: !Ref ReceiptsTable
+    Export:
+      Name: !Sub '${AWS::StackName}-ReceiptsTableName'
+
+  ReceiptProcessingFunctionArn:
+    Description: ARN of the Lambda function for processing receipts
+    Value: !GetAtt ReceiptProcessingFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-ReceiptProcessingFunctionArn'
+
+  GetReceiptDataFunctionArn:
+    Description: ARN of the Lambda function for getting receipt data
+    Value: !GetAtt GetReceiptDataFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-GetReceiptDataFunctionArn'
+
+  ApiEndpoint:
+    Description: URL of the API Gateway endpoint
+    Value: !Sub 'https://${ReceiptAPI}.execute-api.${AWS::Region}.amazonaws.com/${Environment}'
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiEndpoint'

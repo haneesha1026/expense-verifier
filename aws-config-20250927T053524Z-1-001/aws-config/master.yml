@@ -1,0 +1,68 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS CloudFormation Master Template for Expense Tracker Application'
+
+Resources:
+  # Cognito Stack
+  CognitoStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: https://s3.amazonaws.com/your-bucket/cognito.yml
+      TimeoutInMinutes: 10
+
+  # S3 Stack
+  S3Stack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: https://s3.amazonaws.com/your-bucket/s3.yml
+      TimeoutInMinutes: 10
+
+  # DynamoDB Stack
+  DynamoDBStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: https://s3.amazonaws.com/your-bucket/dynamodb.yml
+      TimeoutInMinutes: 10
+
+  # API Stack
+  APIStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn:
+      - CognitoStack
+      - S3Stack
+      - DynamoDBStack
+    Properties:
+      TemplateURL: https://s3.amazonaws.com/your-bucket/api.yml
+      TimeoutInMinutes: 15
+
+Outputs:
+  UserPoolId:
+    Description: ID of the Cognito User Pool
+    Value: !GetAtt CognitoStack.Outputs.UserPoolId
+
+  UserPoolClientId:
+    Description: ID of the Cognito User Pool Client
+    Value: !GetAtt CognitoStack.Outputs.UserPoolClientId
+
+  IdentityPoolId:
+    Description: ID of the Cognito Identity Pool
+    Value: !GetAtt CognitoStack.Outputs.IdentityPoolId
+
+  ReceiptsBucketName:
+    Description: Name of the S3 bucket for storing receipts
+    Value: !GetAtt S3Stack.Outputs.ReceiptsBucketName
+
+  ExpensesTableName:
+    Description: Name of the DynamoDB table for storing expenses
+    Value: !GetAtt DynamoDBStack.Outputs.ExpensesTableName
+
+  BudgetsTableName:
+    Description: Name of the DynamoDB table for storing budgets
+    Value: !GetAtt DynamoDBStack.Outputs.BudgetsTableName
+
+  CategoriesTableName:
+    Description: Name of the DynamoDB table for storing categories
+    Value: !GetAtt DynamoDBStack.Outputs.CategoriesTableName
+
+  ApiEndpoint:
+    Description: URL of the API Gateway endpoint
+    Value: !GetAtt APIStack.Outputs.ApiEndpoint
