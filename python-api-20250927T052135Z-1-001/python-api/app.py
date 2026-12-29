@@ -27,13 +27,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize DynamoDB client
-# In production, use environment variables or AWS IAM roles instead of hardcoded credentials
+# Use the standard AWS credential provider chain (IAM role, profile, or environment).
+# Do not store AWS access keys in source code.
 dynamodb = boto3.resource(
     'dynamodb',
-    region_name='us-east-1',  # Update region if needed
-    aws_access_key_id=os.environ.get('AWS_ACCESS_KEY_ID'),
-    aws_secret_access_key=os.environ.get('AWS_SECRET_ACCESS_KEY')
+    region_name=os.environ.get('AWS_REGION', 'us-east-1')
 )
 
 # Get the table name from environment variables
@@ -53,16 +51,8 @@ async def get_receipt(userId: str, receiptId: str):
         The receipt item from DynamoDB or an appropriate error response
     """
     try:
-        import traceback
-        print(f"Attempting to retrieve receipt for userId: {userId}, receiptId: {receiptId}")
-        print(f"Using DynamoDB table: {table_name}")
-        
-        # First, let's scan the table to see what items exist
         try:
-            scan_response = table.scan(Limit=10)
-            print(f"Available items in table: {scan_response.get('Items', [])}")
-            
-            # Query DynamoDB for the specific receipt
+            # Fetch only the requested item; avoid a full-table scan.
             response = table.get_item(
                 Key={
                     'userId': userId,
@@ -70,18 +60,12 @@ async def get_receipt(userId: str, receiptId: str):
                 }
             )
             
-            print(f"DynamoDB response: {response}")
-            
             # Check if the item was found
             if 'Item' not in response:
-                print(f"Item not found in response: {response}")
-                print(f"Looking for userId: {userId}, receiptId: {receiptId}")
                 return {"status": "not_found", "message": "Receipt not found"}
             
             # Convert DynamoDB Decimal types to float for JSON serialization
             item = response['Item']
-            print(f"Item found: {item}")
-            
             # Process Decimal types for JSON serialization
             item_json = json.loads(json.dumps(item, cls=DecimalEncoder))
             
@@ -111,31 +95,20 @@ async def get_receipt(userId: str, receiptId: str):
                                 if key not in item_json or not item_json[key]:
                                     item_json[key] = value
                 except Exception as parse_error:
-                    print(f"Error parsing structured data from rawText: {str(parse_error)}")
                     # Continue with original rawText if parsing fails
                 
             return item_json
             
         except Exception as e:
             if 'ResourceNotFoundException' in str(e):
-                print(f"Table not found: {table_name}")
-                return {"status": "not_found", "message": "Receipt not found in database", "error": "Table not found"}
-            else:
-                raise e
+                raise HTTPException(status_code=404, detail="Receipt not found")
+            raise
                 
-    except Exception as e:
-        # Log the error for debugging
-        error_message = str(e)
-        print(f"Error retrieving receipt: {error_message}")
-        print(f"Traceback: {traceback.format_exc()}")
-        
-        # Check if it's a ResourceNotFoundException
-        if 'ResourceNotFoundException' in error_message:
-            return {"status": "not_found", "message": "Receipt not found in database"}
-        elif 'ValidationException' in error_message:
-            return {"status": "error", "message": f"Validation error: {error_message}"}
-        else:
-            return {"status": "error", "message": f"An error occurred: {error_message}"}
+    except HTTPException:
+        raise
+    except Exception:
+        # Keep internal AWS/database details out of the API response.
+        raise HTTPException(status_code=500, detail="Unable to retrieve receipt")
 
 @app.get("/")
 async def root():
@@ -162,10 +135,10 @@ async def health_check():
             "table_exists": table_name in table_names,
             "available_tables": table_names
         }
-    except Exception as e:
+    except Exception:
         return {
             "status": "unhealthy",
-            "error": str(e)
+            "message": "Database health check failed"
         }
 
 # Run the application with uvicorn when executed directly
